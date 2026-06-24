@@ -1,0 +1,374 @@
+package pipeline
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/brillio/nightshift/internal/agents"
+	"github.com/brillio/nightshift/internal/checkpoint"
+	gh "github.com/brillio/nightshift/internal/github"
+	"github.com/brillio/nightshift/internal/state"
+)
+
+type Runner struct {
+	ProjectRoot string
+	StateFile   string
+	State       *state.RunState
+}
+
+func (r *Runner) RunStage(stage state.Stage) error {
+	fmt.Printf("\n[nightshift] Stage: %s\n", stage)
+	switch stage {
+	case state.StageDevOpsTriage:
+		return r.stageDevOpsTriage()
+	case state.StageTechLeadPlan:
+		return r.stageTechLeadPlan()
+	case state.StageHumanCheckpoint:
+		return r.stageHumanCheckpoint()
+	case state.StageTDDWriter:
+		return r.stageTDDWriter()
+	case state.StageCoder:
+		return r.stageCoder()
+	case state.StageValidation:
+		return r.stageValidation()
+	case state.StagePRManager:
+		return r.stagePRManager()
+	case state.StageDocWriter:
+		return r.stageDocWriter()
+	case state.StageJudgment:
+		return r.stageJudgment()
+	}
+	return fmt.Errorf("unknown stage: %s", stage)
+}
+
+// --- Stage 1: DevOps Triage ---
+
+func (r *Runner) stageDevOpsTriage() error {
+	rawIssues, err := gh.ListOpenIssues(r.State.Repo)
+	if err != nil {
+		return fmt.Errorf("listing issues: %w", err)
+	}
+
+	ctx, _ := json.Marshal(map[string]any{
+		"repo":   r.State.Repo,
+		"issues": rawIssues,
+	})
+
+	var result struct {
+		TaskGroups []state.TaskGroup `json:"task_groups"`
+		Issues     []state.Issue     `json:"issues"`
+	}
+	if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+		SkillName:   "devops-triage",
+		ContextJSON: ctx,
+	}, &result); err != nil {
+		return err
+	}
+
+	r.State.Issues = result.Issues
+	r.State.TaskGroups = result.TaskGroups
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 2: Tech Lead Plan ---
+
+func (r *Runner) stageTechLeadPlan() error {
+	for i := range r.State.TaskGroups {
+		ctx, _ := json.Marshal(map[string]any{
+			"repo":       r.State.Repo,
+			"task_group": r.State.TaskGroups[i],
+		})
+
+		var result struct {
+			Plan         string   `json:"plan"`
+			FilesTouched []string `json:"files_touched"`
+		}
+		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+			SkillName:   "tech-lead-plan",
+			ContextJSON: ctx,
+			Model:       "claude-opus-4-8",
+		}, &result); err != nil {
+			return err
+		}
+
+		r.State.TaskGroups[i].Plan = result.Plan
+		r.State.TaskGroups[i].FilesTouched = result.FilesTouched
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 3: Human Checkpoint ---
+
+func (r *Runner) stageHumanCheckpoint() error {
+	allPlans := strings.Builder{}
+	for i, tg := range r.State.TaskGroups {
+		allPlans.WriteString(fmt.Sprintf("\n## Task Group %d (issues: %s)\n\n", i+1, issueNums(tg.Issues)))
+		allPlans.WriteString(tg.Plan)
+		allPlans.WriteString("\n")
+	}
+
+	approved := checkpoint.Gate(allPlans.String())
+	if !approved {
+		os.Exit(0)
+	}
+
+	r.State.CheckpointApproved = true
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 4: TDD Writer ---
+
+func (r *Runner) stageTDDWriter() error {
+	for i := range r.State.TaskGroups {
+		ctx, _ := json.Marshal(map[string]any{
+			"repo":       r.State.Repo,
+			"task_group": r.State.TaskGroups[i],
+		})
+
+		var result struct {
+			TestFiles []string `json:"test_files"`
+		}
+		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+			SkillName:   "tdd-writer",
+			ContextJSON: ctx,
+		}, &result); err != nil {
+			return err
+		}
+
+		r.State.TaskGroups[i].TestFiles = result.TestFiles
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 5: Coder ---
+
+func (r *Runner) stageCoder() error {
+	for i := range r.State.TaskGroups {
+		ctx, _ := json.Marshal(map[string]any{
+			"repo":       r.State.Repo,
+			"task_group": r.State.TaskGroups[i],
+		})
+
+		var result struct {
+			Status      string   `json:"status"`
+			ImplFiles   []string `json:"impl_files"`
+			TestSummary string   `json:"test_summary"`
+			Concerns    string   `json:"concerns"`
+		}
+		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+			SkillName:   "coder",
+			ContextJSON: ctx,
+		}, &result); err != nil {
+			return err
+		}
+
+		r.State.TaskGroups[i].ImplFiles = result.ImplFiles
+		r.State.TaskGroups[i].CoderStatus = result.Status
+		r.State.TaskGroups[i].CoderConcerns = result.Concerns
+
+		if result.Status == "BLOCKED" || result.Status == "NEEDS_CONTEXT" {
+			_ = r.State.Save(r.StateFile)
+			return fmt.Errorf("coder halted on task group %s: status=%s concerns=%s", r.State.TaskGroups[i].ID, result.Status, result.Concerns)
+		}
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 6: Validation ---
+
+func (r *Runner) stageValidation() error {
+	for i := range r.State.TaskGroups {
+		ctx, _ := json.Marshal(map[string]any{
+			"repo":       r.State.Repo,
+			"task_group": r.State.TaskGroups[i],
+		})
+
+		var result struct {
+			Pass       bool   `json:"pass"`
+			TestOutput string `json:"test_output"`
+			Reason     string `json:"reason,omitempty"`
+		}
+		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+			SkillName:   "validate",
+			ContextJSON: ctx,
+		}, &result); err != nil {
+			return err
+		}
+
+		r.State.TaskGroups[i].TestOutput = result.TestOutput
+
+		if !result.Pass {
+			return fmt.Errorf("validation failed for group %d: %s", i, result.Reason)
+		}
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 7: PR Manager ---
+
+func (r *Runner) stagePRManager() error {
+	for i := range r.State.TaskGroups {
+		tg := &r.State.TaskGroups[i]
+		branch := fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
+
+		// Commit and push changes on a new branch
+		cmds := [][]string{
+			{"git", "checkout", "-b", branch},
+			{"git", "add", "--"},
+			{"git", "commit", "-m", fmt.Sprintf("nightshift: %s", issueNums(tg.Issues))},
+			{"git", "push", "origin", branch},
+		}
+		for _, args := range cmds {
+			cmd := exec.Command(args[0], args[1:]...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("git op %v: %w", args, err)
+			}
+		}
+
+		title := fmt.Sprintf("[nightshift] %s", issueNums(tg.Issues))
+		prNum, prURL, err := gh.CreatePR(r.State.Repo, branch, "main", title, tg.Plan)
+		if err != nil {
+			return err
+		}
+
+		tg.PRNumber = prNum
+		tg.PRURL = prURL
+		tg.PRBranch = branch
+		fmt.Printf("  PR created: %s\n", prURL)
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 8: Doc Writer ---
+
+func (r *Runner) stageDocWriter() error {
+	for i := range r.State.TaskGroups {
+		ctx, _ := json.Marshal(map[string]any{
+			"repo":       r.State.Repo,
+			"task_group": r.State.TaskGroups[i],
+		})
+
+		var result struct {
+			DocsUpdated []string `json:"docs_updated"`
+		}
+		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+			SkillName:   "doc-writer",
+			ContextJSON: ctx,
+		}, &result); err != nil {
+			return err
+		}
+
+		r.State.TaskGroups[i].DocsUpdated = result.DocsUpdated
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+// --- Stage 9: Judgment Panel ---
+
+var judgmentPanels = []struct {
+	Persona string
+	Model   string
+}{
+	{"Security Auditor", "claude-opus-4-8"},
+	{"Threat Modeler", "claude-opus-4-8"},
+	{"Architecture Reviewer", "claude-sonnet-4-6"},
+	{"Performance Reviewer", "claude-sonnet-4-6"},
+	{"Correctness Reviewer", "claude-haiku-4-5-20251001"},
+}
+
+func (r *Runner) stageJudgment() error {
+	allPass := true
+
+	for _, tg := range r.State.TaskGroups {
+		for _, panel := range judgmentPanels {
+			ctx, _ := json.Marshal(map[string]any{
+				"repo":       r.State.Repo,
+				"task_group": tg,
+				"persona":    panel.Persona,
+			})
+
+			var result struct {
+				Pass      bool          `json:"pass"`
+				Findings  string        `json:"findings"`
+				NewIssues []state.Issue `json:"new_issues,omitempty"`
+			}
+			if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
+				SkillName:   "judgment-panel",
+				ContextJSON: ctx,
+				Model:       panel.Model,
+			}, &result); err != nil {
+				return err
+			}
+
+			verdict := state.JudgmentVerdict{
+				Panel:     fmt.Sprintf("%s / %s", panel.Persona, tg.ID),
+				Model:     panel.Model,
+				Persona:   panel.Persona,
+				Pass:      result.Pass,
+				Findings:  result.Findings,
+				NewIssues: result.NewIssues,
+			}
+			r.State.Verdicts = append(r.State.Verdicts, verdict)
+
+			if !result.Pass {
+				allPass = false
+				fmt.Printf("  [FAIL] %s (%s): %s\n", panel.Persona, panel.Model, result.Findings)
+
+				// Auto-create new issues for failures
+				for _, issue := range result.NewIssues {
+					body := fmt.Sprintf("**Auto-generated by nightshift judgment panel**\n\nPanel: %s\nOriginal issue(s): %s\n\n%s",
+						panel.Persona, issueNums(tg.Issues), issue.Body)
+					num, err := gh.CreateIssue(r.State.Repo, issue.Title, body, issue.Type, issue.Priority)
+					if err != nil {
+						fmt.Printf("  Warning: failed to create issue: %v\n", err)
+						continue
+					}
+					issue.Number = num
+					r.State.GeneratedIssues = append(r.State.GeneratedIssues, issue)
+					fmt.Printf("  Created issue #%d: %s\n", num, issue.Title)
+				}
+			} else {
+				fmt.Printf("  [PASS] %s (%s)\n", panel.Persona, panel.Model)
+			}
+
+			// Avoid rate limiting between panel calls
+			time.Sleep(2 * time.Second)
+		}
+	}
+
+	if !allPass {
+		fmt.Printf("\n[nightshift] %d new issues generated from judgment failures — they will enter the next pipeline run.\n",
+			len(r.State.GeneratedIssues))
+	}
+
+	r.State.NextStage()
+	return r.State.Save(r.StateFile)
+}
+
+func issueNums(issues []state.Issue) string {
+	nums := make([]string, len(issues))
+	for i, iss := range issues {
+		nums[i] = fmt.Sprintf("#%d", iss.Number)
+	}
+	return strings.Join(nums, ", ")
+}

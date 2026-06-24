@@ -1,0 +1,4 @@
+factory-state.json
+bin/
+headroom_memory.db
+*.db
