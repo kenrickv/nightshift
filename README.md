@@ -110,24 +110,37 @@ echo "factory-state.json" >> .gitignore
 
 ## Running the pipeline
 
-### Start a new run
+There are two ways to start a run: pull from open GitHub issues, or describe what you want built.
+
+### From GitHub issues
 
 ```bash
-# From your project root
 factory run --repo your-org/your-repo --project .
 ```
 
-Also copy the constitution:
+Pulls all open issues, groups them into non-conflicting batches, writes a plan, pauses for approval, then runs stages 4–9 automatically.
+
+### From a description
+
+```bash
+factory run --repo your-org/your-repo --project . --describe
+```
+
+Prompts you to describe what you want built in plain language. The intake agent rewrites it into a structured GitHub issue with measurable acceptance criteria, shows you a preview, asks for confirmation, files it, then immediately starts the pipeline.
+
+If the acceptance criteria aren't specific enough (e.g. "make it faster"), the intake agent blocks filing and tells you exactly what to sharpen. Fix the description and re-run.
+
+You can also file an issue without starting the pipeline:
+
+```bash
+factory intake --repo your-org/your-repo
+```
+
+Also copy the constitution to your project if you haven't already:
 
 ```bash
 cp ~/Projects/nightshift/CONSTITUTION.md .
 ```
-
-The binary will:
-1. Pull all open GitHub issues
-2. Group them into non-conflicting batches
-3. Write a plan and **pause for your approval**
-4. Run stages 4–9 automatically
 
 ### Resume after a failure
 
@@ -172,23 +185,6 @@ Approve this plan? [y/N/edit]:
 | `edit` | Opens `factory-state.json` for manual plan edits, then re-run with `--resume` |
 
 **This is the only step that requires a human.** Everything else runs unattended.
-
----
-
-## Filing issues
-
-Instead of typing raw into GitHub, use intake to get a structured, classified issue:
-
-```bash
-factory intake --repo your-org/your-repo
-```
-
-Paste your rough description, press Enter twice. The agent rewrites it with:
-- Clear title
-- Structured body (source / problem / expected behavior / acceptance criteria / error handling / out of scope)
-- Spec-first gate: if acceptance criteria aren't measurable, the agent blocks filing and asks you to sharpen them
-- Type classification: `bug` | `chore` | `feature`
-- Priority: `P0` (outage) → `P3` (polish)
 
 ---
 

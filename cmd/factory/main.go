@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/brillio/nightshift/internal/agents"
+	gh "github.com/brillio/nightshift/internal/github"
 	"github.com/brillio/nightshift/internal/pipeline"
 	"github.com/brillio/nightshift/internal/state"
 	"github.com/google/uuid"
@@ -17,6 +22,7 @@ var (
 	flagStateFile   string
 	flagProjectRoot string
 	flagResume      bool
+	flagDescribe    bool
 )
 
 func main() {
@@ -34,11 +40,12 @@ func main() {
 	run.Flags().StringVar(&flagStateFile, "state", "factory-state.json", "Path to state file")
 	run.Flags().StringVar(&flagProjectRoot, "project", ".", "Path to target project root")
 	run.Flags().BoolVar(&flagResume, "resume", false, "Resume from existing state file")
+	run.Flags().BoolVar(&flagDescribe, "describe", false, "Start from a manual description instead of open GitHub issues")
 	run.MarkFlagRequired("repo")
 
 	intake := &cobra.Command{
 		Use:   "intake",
-		Short: "Rewrite and classify a raw issue before filing",
+		Short: "Rewrite and file a raw issue description",
 		RunE:  runIntake,
 	}
 	intake.Flags().StringVar(&flagRepo, "repo", "", "GitHub repo (owner/name)")
@@ -58,6 +65,85 @@ func main() {
 	}
 }
 
+// readDescription reads multi-line input from stdin until a blank line is entered.
+func readDescription() (string, error) {
+	fmt.Print("Describe what you want built (press Enter twice when done):\n\n")
+	scanner := bufio.NewScanner(os.Stdin)
+	var lines []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" && len(lines) > 0 {
+			break
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// intakeResult is the structured output from the issue-intake agent.
+type intakeResult struct {
+	Title         string   `json:"title"`
+	Body          string   `json:"body"`
+	Type          string   `json:"type"`
+	Priority      string   `json:"priority"`
+	Labels        []string `json:"labels"`
+	Blocked       bool     `json:"blocked"`
+	BlockedReason string   `json:"blocked_reason"`
+}
+
+// runDescribeAndFile prompts for a description, runs the intake agent, confirms with the user,
+// and files the issue to GitHub. Returns the filed issue number.
+func runDescribeAndFile(absRoot string) (int, error) {
+	description, err := readDescription()
+	if err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(description) == "" {
+		return 0, fmt.Errorf("no description provided")
+	}
+
+	fmt.Println("\nRunning intake agent...")
+
+	ctx, _ := json.Marshal(map[string]any{"description": description})
+	var result intakeResult
+	if err := agents.RunAndParse(absRoot, agents.RunOptions{
+		SkillName:   "issue-intake",
+		ContextJSON: ctx,
+	}, &result); err != nil {
+		return 0, err
+	}
+
+	if result.Blocked {
+		fmt.Printf("\n⚠  Intake blocked — acceptance criteria need to be sharpened:\n\n%s\n", result.BlockedReason)
+		fmt.Println("\nRevise your description and try again.")
+		return 0, fmt.Errorf("intake blocked: %s", result.BlockedReason)
+	}
+
+	fmt.Printf("\n── Structured issue ──────────────────────────────────────────\n")
+	fmt.Printf("Title:    %s\n", result.Title)
+	fmt.Printf("Type:     %s   Priority: %s\n", result.Type, result.Priority)
+	fmt.Printf("Labels:   %s\n", strings.Join(result.Labels, ", "))
+	fmt.Printf("\n%s\n", result.Body)
+	fmt.Printf("──────────────────────────────────────────────────────────────\n")
+
+	fmt.Print("\nFile this issue to GitHub? [y/N]: ")
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Scan()
+	if strings.ToLower(strings.TrimSpace(scanner.Text())) != "y" {
+		return 0, fmt.Errorf("aborted")
+	}
+
+	num, err := gh.CreateIssue(flagRepo, result.Title, result.Body, result.Type, result.Priority)
+	if err != nil {
+		return 0, fmt.Errorf("filing issue: %w", err)
+	}
+	fmt.Printf("\nFiled as #%d\n", num)
+	return num, nil
+}
+
 func runPipeline(cmd *cobra.Command, args []string) error {
 	absRoot, err := filepath.Abs(flagProjectRoot)
 	if err != nil {
@@ -73,6 +159,13 @@ func runPipeline(cmd *cobra.Command, args []string) error {
 		}
 		fmt.Printf("[nightshift] Resuming from stage: %s\n", s.Stage)
 	} else {
+		if flagDescribe {
+			if _, err := runDescribeAndFile(absRoot); err != nil {
+				return err
+			}
+			fmt.Println("\n[nightshift] Issue filed — starting pipeline...")
+		}
+
 		s = &state.RunState{
 			RunID:     uuid.New().String(),
 			Repo:      flagRepo,
@@ -110,20 +203,9 @@ func runIntake(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	fmt.Print("Describe the issue (press Enter twice when done):\n> ")
-
-	var body string
-	var line string
-	for {
-		fmt.Scanln(&line)
-		if line == "" && body != "" {
-			break
-		}
-		body += line + "\n"
+	if _, err := runDescribeAndFile(absRoot); err != nil {
+		return err
 	}
-
-	_ = absRoot
-	fmt.Printf("TODO: invoke issue-intake skill with body:\n%s\n", body)
 	return nil
 }
 
