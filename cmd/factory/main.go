@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,20 +66,27 @@ func main() {
 	}
 }
 
-// readDescription reads multi-line input from stdin until a blank line is entered.
-func readDescription() (string, error) {
+// readDescription reads multi-line input from r until a blank line is entered.
+// The caller must pass a shared bufio.Reader so subsequent reads from the same
+// stdin are not lost to the scanner's internal buffer.
+func readDescription(r *bufio.Reader) (string, error) {
 	fmt.Print("Describe what you want built (press Enter twice when done):\n\n")
-	scanner := bufio.NewScanner(os.Stdin)
 	var lines []string
-	for scanner.Scan() {
-		line := scanner.Text()
+	for {
+		line, err := r.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
 		if line == "" && len(lines) > 0 {
+			return strings.Join(lines, "\n"), nil
+		}
+		if line != "" {
+			lines = append(lines, line)
+		}
+		if err == io.EOF {
 			break
 		}
-		lines = append(lines, line)
-	}
-	if err := scanner.Err(); err != nil {
-		return "", err
+		if err != nil {
+			return "", err
+		}
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -95,14 +103,19 @@ type intakeResult struct {
 }
 
 // runDescribeAndFile prompts for a description, runs the intake agent, confirms with the user,
-// and files the issue to GitHub. Returns the filed issue number.
-func runDescribeAndFile(absRoot string) (int, error) {
-	description, err := readDescription()
+// and optionally files the issue to GitHub. Returns the intake result and the filed issue number
+// (0 if the user chose to continue without filing).
+func runDescribeAndFile(absRoot string) (*intakeResult, int, error) {
+	// One shared reader for all stdin I/O in this function; creating separate
+	// bufio.Scanners would each buffer ahead on the pipe and lose bytes.
+	r := bufio.NewReader(os.Stdin)
+
+	description, err := readDescription(r)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if strings.TrimSpace(description) == "" {
-		return 0, fmt.Errorf("no description provided")
+		return nil, 0, fmt.Errorf("no description provided")
 	}
 
 	fmt.Println("\nRunning intake agent...")
@@ -113,13 +126,13 @@ func runDescribeAndFile(absRoot string) (int, error) {
 		SkillName:   "issue-intake",
 		ContextJSON: ctx,
 	}, &result); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 
 	if result.Blocked {
 		fmt.Printf("\n⚠  Intake blocked — acceptance criteria need to be sharpened:\n\n%s\n", result.BlockedReason)
 		fmt.Println("\nRevise your description and try again.")
-		return 0, fmt.Errorf("intake blocked: %s", result.BlockedReason)
+		return nil, 0, fmt.Errorf("intake blocked: %s", result.BlockedReason)
 	}
 
 	fmt.Printf("\n── Structured issue ──────────────────────────────────────────\n")
@@ -129,19 +142,24 @@ func runDescribeAndFile(absRoot string) (int, error) {
 	fmt.Printf("\n%s\n", result.Body)
 	fmt.Printf("──────────────────────────────────────────────────────────────\n")
 
-	fmt.Print("\nFile this issue to GitHub? [y/N]: ")
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Scan()
-	if strings.ToLower(strings.TrimSpace(scanner.Text())) != "y" {
-		return 0, fmt.Errorf("aborted")
-	}
+	fmt.Print("\nFile this issue to GitHub? [y/c/N] (c = continue pipeline without filing): ")
+	choiceLine, _ := r.ReadString('\n')
+	choice := strings.ToLower(strings.TrimSpace(choiceLine))
 
-	num, err := gh.CreateIssue(flagRepo, result.Title, result.Body, result.Type, result.Priority)
-	if err != nil {
-		return 0, fmt.Errorf("filing issue: %w", err)
+	switch choice {
+	case "y":
+		num, err := gh.CreateIssue(flagRepo, result.Title, result.Body, result.Type, result.Priority)
+		if err != nil {
+			return nil, 0, fmt.Errorf("filing issue: %w", err)
+		}
+		fmt.Printf("\nFiled as #%d\n", num)
+		return &result, num, nil
+	case "c":
+		fmt.Println("\nContinuing without filing to GitHub.")
+		return &result, 0, nil
+	default:
+		return nil, 0, fmt.Errorf("aborted")
 	}
-	fmt.Printf("\nFiled as #%d\n", num)
-	return num, nil
 }
 
 func runPipeline(cmd *cobra.Command, args []string) error {
@@ -159,20 +177,43 @@ func runPipeline(cmd *cobra.Command, args []string) error {
 		}
 		fmt.Printf("[nightshift] Resuming from stage: %s\n", s.Stage)
 	} else {
-		if flagDescribe {
-			if _, err := runDescribeAndFile(absRoot); err != nil {
-				return err
-			}
-			fmt.Println("\n[nightshift] Issue filed — starting pipeline...")
-		}
+		startStage := state.StageDevOpsTriage
 
 		s = &state.RunState{
 			RunID:     uuid.New().String(),
 			Repo:      flagRepo,
-			Stage:     state.StageDevOpsTriage,
+			Stage:     startStage,
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
 		}
+
+		if flagDescribe {
+			intake, issueNum, err := runDescribeAndFile(absRoot)
+			if err != nil {
+				return err
+			}
+			if issueNum == 0 {
+				// User chose to skip filing — seed the state directly and bypass DevOpsTriage.
+				synthetic := state.Issue{
+					Number:   0,
+					Title:    intake.Title,
+					Body:     intake.Body,
+					Type:     intake.Type,
+					Priority: intake.Priority,
+					Labels:   intake.Labels,
+				}
+				s.Issues = []state.Issue{synthetic}
+				s.TaskGroups = []state.TaskGroup{{
+					ID:     "local-" + s.RunID[:8],
+					Issues: []state.Issue{synthetic},
+				}}
+				s.Stage = state.StageTechLeadPlan
+				fmt.Println("\n[nightshift] Skipping GitHub — starting pipeline at tech-lead-plan...")
+			} else {
+				fmt.Println("\n[nightshift] Issue filed — starting pipeline...")
+			}
+		}
+
 		if err := s.Save(flagStateFile); err != nil {
 			return err
 		}
@@ -203,7 +244,7 @@ func runIntake(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if _, err := runDescribeAndFile(absRoot); err != nil {
+	if _, _, err := runDescribeAndFile(absRoot); err != nil {
 		return err
 	}
 	return nil
