@@ -32,17 +32,49 @@ Read `CONSTITUTION.md` for the non-negotiable rules governing all agents and hum
 
 ### Prerequisites
 
+**macOS**
+
 - [Go 1.22+](https://go.dev/dl/) — `brew install go`
+- Git — ships with Xcode Command Line Tools (`xcode-select --install`), or `brew install git`
 - [Claude Code CLI](https://claude.ai/code) — `npm install -g @anthropic-ai/claude-code`
 - [GitHub CLI](https://cli.github.com/) — `brew install gh && gh auth login`
 - [Headroom](https://github.com/headroomlabs-ai/headroom) — `pip install "headroom-ai[mcp,memory,ml,code,proxy]"`
 
+**Windows (PowerShell)**
+
+- [Go 1.22+](https://go.dev/dl/) — `winget install GoLang.Go`
+- Git — `winget install Git.Git`
+- Node.js (required for the Claude Code CLI) — `winget install OpenJS.NodeJS.LTS`
+- [Claude Code CLI](https://claude.ai/code) — `npm install -g @anthropic-ai/claude-code`
+- [GitHub CLI](https://cli.github.com/) — `winget install GitHub.cli` then `gh auth login`
+- [Headroom](https://github.com/headroomlabs-ai/headroom) — `pip install "headroom-ai[mcp,memory,ml,code,proxy]"`
+
+> After each `winget install`, open a new PowerShell window so the updated `PATH` takes effect before continuing.
+
 ### Install the binary
+
+**macOS**
 
 ```bash
 cd nightshift
 make install        # builds factory → /usr/local/bin/factory
 
+factory --help      # verify
+```
+
+**Windows (PowerShell)**
+
+There's no `make` by default on Windows, so build with `go build` directly and put the binary on your `PATH` yourself:
+
+```powershell
+cd nightshift
+go build -o bin\factory.exe .\cmd\factory
+
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\nightshift" | Out-Null
+Copy-Item bin\factory.exe "$env:LOCALAPPDATA\nightshift\factory.exe" -Force
+[Environment]::SetEnvironmentVariable("Path", "$env:Path;$env:LOCALAPPDATA\nightshift", "User")
+
+# open a new PowerShell window, then:
 factory --help      # verify
 ```
 
@@ -52,20 +84,40 @@ The factory runs 50–100 agents simultaneously. Headroom compresses all LLM tra
 
 **1. Register the MCP server** (one-time, user-scoped):
 
+macOS:
+
 ```bash
 headroom_bin=$(python3 -m site --user-base)/bin/headroom
 claude mcp add headroom "$headroom_bin" mcp serve -s user
 claude mcp get headroom   # should show Status: Connected
 ```
 
+Windows (PowerShell):
+
+```powershell
+$headroomBin = "$(python -m site --user-base)\Scripts\headroom.exe"
+claude mcp add headroom "$headroomBin" mcp serve -s user
+claude mcp get headroom   # should show Status: Connected
+```
+
 **2. Add Headroom to your PATH** (one-time):
+
+macOS:
 
 ```bash
 echo 'export PATH="/Users/kenrickvaz/Library/Python/3.13/bin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
-**3. Start the proxy** in a dedicated terminal before running the factory:
+Windows (PowerShell):
+
+```powershell
+$pyScripts = "$(python -m site --user-base)\Scripts"
+[Environment]::SetEnvironmentVariable("Path", "$env:Path;$pyScripts", "User")
+# open a new PowerShell window to pick up the change
+```
+
+**3. Start the proxy** in a dedicated terminal before running the factory (same command on both platforms):
 
 ```bash
 headroom proxy --port 8787
@@ -75,6 +127,8 @@ The proxy intercepts every Anthropic API call and compresses large payloads auto
 
 **4. Run the factory through the proxy:**
 
+macOS:
+
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:8787 factory run --repo your-org/your-repo --project .
 ```
@@ -83,6 +137,19 @@ Set `ANTHROPIC_BASE_URL` in your shell profile to make it permanent:
 
 ```bash
 echo 'export ANTHROPIC_BASE_URL=http://127.0.0.1:8787' >> ~/.zshrc
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
+factory run --repo your-org/your-repo --project .
+```
+
+Set it permanently for your user account:
+
+```powershell
+[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", "http://127.0.0.1:8787", "User")
 ```
 
 **5. Check savings:**
@@ -98,12 +165,24 @@ headroom perf        # summary after a run
 
 Each project that uses the factory needs the skill files in its `.claude/commands/` directory. These are the prompt definitions for each agent role.
 
+macOS:
+
 ```bash
 cd /your/project
 cp -r ~/Projects/nightshift/.claude/commands/ .claude/commands/
 
 # Add to .gitignore
 echo "factory-state.json" >> .gitignore
+```
+
+Windows (PowerShell):
+
+```powershell
+cd C:\your\project
+Copy-Item -Recurse "$HOME\Projects\nightshift\.claude\commands" .claude\commands
+
+# Add to .gitignore
+Add-Content .gitignore "factory-state.json"
 ```
 
 ---
@@ -138,8 +217,16 @@ factory intake --repo your-org/your-repo
 
 Also copy the constitution to your project if you haven't already:
 
+macOS:
+
 ```bash
 cp ~/Projects/nightshift/CONSTITUTION.md .
+```
+
+Windows (PowerShell):
+
+```powershell
+Copy-Item "$HOME\Projects\nightshift\CONSTITUTION.md" .
 ```
 
 ### Resume after a failure
@@ -269,9 +356,11 @@ your-project/
 
 ## Troubleshooting
 
-**`connection refused` on port 8787** — the Headroom proxy isn't running. Start it with `headroom proxy --port 8787` in a separate terminal, or unset `ANTHROPIC_BASE_URL` to bypass it.
+**`connection refused` on port 8787** — the Headroom proxy isn't running. Start it with `headroom proxy --port 8787` in a separate terminal, or bypass it: macOS `unset ANTHROPIC_BASE_URL`, Windows (PowerShell) `Remove-Item Env:\ANTHROPIC_BASE_URL`.
 
-**`factory: command not found`** — run `make install` from the nightshift repo, or ensure `/usr/local/bin` is in your `$PATH`.
+**`factory: command not found`** (macOS) — run `make install` from the nightshift repo, or ensure `/usr/local/bin` is in your `$PATH`.
+
+**`'factory' is not recognized...`** (Windows) — the folder containing `factory.exe` isn't on your `PATH`. Re-run the "Install the binary" step above, then open a new PowerShell window.
 
 **Stage fails with "skill not found"** — the `.claude/commands/` directory is missing from your project. Re-run the copy step above.
 

@@ -225,10 +225,13 @@ func (r *Runner) stagePRManager() error {
 		tg := &r.State.TaskGroups[i]
 		branch := fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
 
-		// Commit and push changes on a new branch
+		addFiles := append(append([]string{}, tg.ImplFiles...), tg.TestFiles...)
+
+		// Commit and push changes on a new branch, cut from main so each
+		// group's PR only contains its own diff.
 		cmds := [][]string{
-			{"git", "checkout", "-b", branch},
-			{"git", "add", "--"},
+			{"git", "checkout", "-b", branch, "main"},
+			append([]string{"git", "add"}, addFiles...),
 			{"git", "commit", "-m", fmt.Sprintf("nightshift: %s", issueNums(tg.Issues))},
 			{"git", "push", "origin", branch},
 		}

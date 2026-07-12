@@ -55,7 +55,7 @@ func Run(projectRoot string, opts RunOptions) (*RunResult, error) {
 	cmd.Stdout = &out
 
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("agent %q failed: %w", opts.SkillName, err)
+		return nil, fmt.Errorf("agent %q failed: %w\n%s", opts.SkillName, err, out.String())
 	}
 
 	return &RunResult{Output: strings.TrimSpace(out.String()), Model: model}, nil
