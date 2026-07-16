@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -27,13 +28,14 @@ func CreateIssue(repo, title, body, issueType, priority string) (int, error) {
 		"--title", title,
 		"--body", body,
 		"--label", labels,
-		"--json", "number",
 	)
 	if err != nil {
 		return 0, err
 	}
-	var result struct{ Number int }
-	return result.Number, json.Unmarshal([]byte(out), &result)
+	// `gh issue create` has no --json flag; it prints the issue URL on
+	// success (e.g. https://github.com/owner/repo/issues/42).
+	num, _, err := parseNumberFromURL(out)
+	return num, err
 }
 
 func CreatePR(repo, branch, base, title, body string) (int, string, error) {
@@ -43,16 +45,56 @@ func CreatePR(repo, branch, base, title, body string) (int, string, error) {
 		"--base", base,
 		"--title", title,
 		"--body", body,
-		"--json", "number,url",
 	)
+	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			// A resumed run (or a stray manual PR) may have already opened
+			// a PR for this branch — reuse it and sync it to the intended
+			// title/body rather than leaving stale content in place.
+			num, url, findErr := existingPR(repo, branch)
+			if findErr != nil {
+				return 0, "", findErr
+			}
+			if _, editErr := gh("pr", "edit", strconv.Itoa(num),
+				"--repo", repo, "--title", title, "--body", body); editErr != nil {
+				return 0, "", editErr
+			}
+			return num, url, nil
+		}
+		return 0, "", err
+	}
+	// `gh pr create` has no --json flag either; it prints the PR URL on
+	// success (e.g. https://github.com/owner/repo/pull/5).
+	num, url, err := parseNumberFromURL(out)
+	return num, url, err
+}
+
+func existingPR(repo, branch string) (int, string, error) {
+	out, err := gh("pr", "view", branch, "--repo", repo, "--json", "number,url")
 	if err != nil {
 		return 0, "", err
 	}
 	var result struct {
-		Number int
-		URL    string
+		Number int    `json:"number"`
+		URL    string `json:"url"`
 	}
-	return result.Number, result.URL, json.Unmarshal([]byte(out), &result)
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		return 0, "", err
+	}
+	return result.Number, result.URL, nil
+}
+
+// parseNumberFromURL extracts the trailing numeric ID from a `gh ... create`
+// URL, which is printed as the last line of stdout on success.
+func parseNumberFromURL(out string) (int, string, error) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	url := strings.TrimSpace(lines[len(lines)-1])
+	parts := strings.Split(url, "/")
+	num, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil {
+		return 0, url, fmt.Errorf("could not parse number from url %q: %w", url, err)
+	}
+	return num, url, nil
 }
 
 func MergePR(repo string, prNumber int) error {

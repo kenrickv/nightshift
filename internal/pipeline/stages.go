@@ -128,6 +128,20 @@ func (r *Runner) stageHumanCheckpoint() error {
 
 func (r *Runner) stageTDDWriter() error {
 	for i := range r.State.TaskGroups {
+		tg := &r.State.TaskGroups[i]
+
+		// Cut the task group's branch here, before any agent writes a single
+		// file, so every commit from this point on (tests, implementation,
+		// docs) lands on an isolated branch instead of main.
+		if tg.PRBranch == "" {
+			tg.PRBranch = fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
+			if err := runGit("checkout", "-b", tg.PRBranch, "main"); err != nil {
+				return err
+			}
+		} else if err := runGit("checkout", tg.PRBranch); err != nil {
+			return err
+		}
+
 		ctx, _ := json.Marshal(map[string]any{
 			"repo":       r.State.Repo,
 			"task_group": r.State.TaskGroups[i],
@@ -154,6 +168,11 @@ func (r *Runner) stageTDDWriter() error {
 
 func (r *Runner) stageCoder() error {
 	for i := range r.State.TaskGroups {
+		tg := &r.State.TaskGroups[i]
+		if err := runGit("checkout", tg.PRBranch); err != nil {
+			return err
+		}
+
 		ctx, _ := json.Marshal(map[string]any{
 			"repo":       r.State.Repo,
 			"task_group": r.State.TaskGroups[i],
@@ -190,6 +209,11 @@ func (r *Runner) stageCoder() error {
 
 func (r *Runner) stageValidation() error {
 	for i := range r.State.TaskGroups {
+		tg := &r.State.TaskGroups[i]
+		if err := runGit("checkout", tg.PRBranch); err != nil {
+			return err
+		}
+
 		ctx, _ := json.Marshal(map[string]any{
 			"repo":       r.State.Repo,
 			"task_group": r.State.TaskGroups[i],
@@ -223,36 +247,24 @@ func (r *Runner) stageValidation() error {
 func (r *Runner) stagePRManager() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
-		branch := fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
 
-		addFiles := append(append([]string{}, tg.ImplFiles...), tg.TestFiles...)
-
-		// Commit and push changes on a new branch, cut from main so each
-		// group's PR only contains its own diff.
-		cmds := [][]string{
-			{"git", "checkout", "-b", branch, "main"},
-			append([]string{"git", "add"}, addFiles...),
-			{"git", "commit", "-m", fmt.Sprintf("nightshift: %s", issueNums(tg.Issues))},
-			{"git", "push", "origin", branch},
+		// Tests and implementation were already committed to tg.PRBranch by
+		// the TDD Writer and Coder stages; just push what's there.
+		if err := runGit("checkout", tg.PRBranch); err != nil {
+			return err
 		}
-		for _, args := range cmds {
-			cmd := exec.Command(args[0], args[1:]...)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("git op %v: %w", args, err)
-			}
+		if err := runGit("push", "origin", tg.PRBranch); err != nil {
+			return err
 		}
 
 		title := fmt.Sprintf("[nightshift] %s", issueNums(tg.Issues))
-		prNum, prURL, err := gh.CreatePR(r.State.Repo, branch, "main", title, tg.Plan)
+		prNum, prURL, err := gh.CreatePR(r.State.Repo, tg.PRBranch, "main", title, tg.Plan)
 		if err != nil {
 			return err
 		}
 
 		tg.PRNumber = prNum
 		tg.PRURL = prURL
-		tg.PRBranch = branch
 		fmt.Printf("  PR created: %s\n", prURL)
 	}
 
@@ -264,13 +276,19 @@ func (r *Runner) stagePRManager() error {
 
 func (r *Runner) stageDocWriter() error {
 	for i := range r.State.TaskGroups {
+		tg := &r.State.TaskGroups[i]
+		if err := runGit("checkout", tg.PRBranch); err != nil {
+			return err
+		}
+
 		ctx, _ := json.Marshal(map[string]any{
 			"repo":       r.State.Repo,
 			"task_group": r.State.TaskGroups[i],
 		})
 
 		var result struct {
-			DocsUpdated []string `json:"docs_updated"`
+			DocsUpdated  []string `json:"docs_updated"`
+			EvidencePath string   `json:"evidence_path"`
 		}
 		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
 			SkillName:   "doc-writer",
@@ -279,7 +297,23 @@ func (r *Runner) stageDocWriter() error {
 			return err
 		}
 
-		r.State.TaskGroups[i].DocsUpdated = result.DocsUpdated
+		tg.DocsUpdated = result.DocsUpdated
+
+		addFiles := append([]string{}, result.DocsUpdated...)
+		if result.EvidencePath != "" {
+			addFiles = append(addFiles, result.EvidencePath)
+		}
+		if len(addFiles) > 0 {
+			if err := runGit(append([]string{"add"}, addFiles...)...); err != nil {
+				return err
+			}
+			if err := runGit("commit", "-m", fmt.Sprintf("nightshift: docs for %s", issueNums(tg.Issues))); err != nil {
+				return err
+			}
+			if err := runGit("push", "origin", tg.PRBranch); err != nil {
+				return err
+			}
+		}
 	}
 
 	r.State.NextStage()
@@ -366,6 +400,16 @@ func (r *Runner) stageJudgment() error {
 
 	r.State.NextStage()
 	return r.State.Save(r.StateFile)
+}
+
+func runGit(args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git %v: %w", args, err)
+	}
+	return nil
 }
 
 func issueNums(issues []state.Issue) string {
