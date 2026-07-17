@@ -23,7 +23,7 @@ Given the `<context>` block containing `repo`, `task_group`, and `persona`:
 
 ## Output format
 
-Respond ONLY with valid JSON:
+Respond ONLY with valid JSON. When quoting text, code, or acceptance criteria inside a string value, use single quotes ('like this') instead of double quotes — a literal unescaped `"` inside a JSON string breaks the parser.
 
 ```json
 {
