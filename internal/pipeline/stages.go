@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -130,6 +131,13 @@ func (r *Runner) stageTDDWriter() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
 
+		// Refuse to switch branches on a dirty tree: an uncommitted or
+		// untracked file from a previous task group would silently ride
+		// along into this group's branch via git checkout.
+		if err := ensureCleanTree(fmt.Sprintf("before starting task group %s", tg.ID)); err != nil {
+			return err
+		}
+
 		// Cut the task group's branch here, before any agent writes a single
 		// file, so every commit from this point on (tests, implementation,
 		// docs) lands on an isolated branch instead of main.
@@ -157,7 +165,15 @@ func (r *Runner) stageTDDWriter() error {
 			return err
 		}
 
-		r.State.TaskGroups[i].TestFiles = result.TestFiles
+		tg.TestFiles = result.TestFiles
+
+		// Commit deterministically in Go rather than trusting the agent's
+		// own git commit: the Go binary owns ordering and state, and a
+		// forgotten or partial agent commit is exactly what leaks a task
+		// group's files into the next group's branch.
+		if err := commitFiles(result.TestFiles, fmt.Sprintf("nightshift: tests for %s", issueNums(tg.Issues))); err != nil {
+			return err
+		}
 	}
 
 	r.State.NextStage()
@@ -169,6 +185,9 @@ func (r *Runner) stageTDDWriter() error {
 func (r *Runner) stageCoder() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
+		if err := ensureCleanTree(fmt.Sprintf("before starting task group %s", tg.ID)); err != nil {
+			return err
+		}
 		if err := runGit("checkout", tg.PRBranch); err != nil {
 			return err
 		}
@@ -191,13 +210,17 @@ func (r *Runner) stageCoder() error {
 			return err
 		}
 
-		r.State.TaskGroups[i].ImplFiles = result.ImplFiles
-		r.State.TaskGroups[i].CoderStatus = result.Status
-		r.State.TaskGroups[i].CoderConcerns = result.Concerns
+		tg.ImplFiles = result.ImplFiles
+		tg.CoderStatus = result.Status
+		tg.CoderConcerns = result.Concerns
 
 		if result.Status == "BLOCKED" || result.Status == "NEEDS_CONTEXT" {
 			_ = r.State.Save(r.StateFile)
-			return fmt.Errorf("coder halted on task group %s: status=%s concerns=%s", r.State.TaskGroups[i].ID, result.Status, result.Concerns)
+			return fmt.Errorf("coder halted on task group %s: status=%s concerns=%s", tg.ID, result.Status, result.Concerns)
+		}
+
+		if err := commitFiles(result.ImplFiles, fmt.Sprintf("nightshift: implementation for %s", issueNums(tg.Issues))); err != nil {
+			return err
 		}
 	}
 
@@ -210,6 +233,9 @@ func (r *Runner) stageCoder() error {
 func (r *Runner) stageValidation() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
+		if err := ensureCleanTree(fmt.Sprintf("before starting task group %s", tg.ID)); err != nil {
+			return err
+		}
 		if err := runGit("checkout", tg.PRBranch); err != nil {
 			return err
 		}
@@ -247,6 +273,9 @@ func (r *Runner) stageValidation() error {
 func (r *Runner) stagePRManager() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
+		if err := ensureCleanTree(fmt.Sprintf("before starting task group %s", tg.ID)); err != nil {
+			return err
+		}
 
 		// Tests and implementation were already committed to tg.PRBranch by
 		// the TDD Writer and Coder stages; just push what's there.
@@ -277,6 +306,9 @@ func (r *Runner) stagePRManager() error {
 func (r *Runner) stageDocWriter() error {
 	for i := range r.State.TaskGroups {
 		tg := &r.State.TaskGroups[i]
+		if err := ensureCleanTree(fmt.Sprintf("before starting task group %s", tg.ID)); err != nil {
+			return err
+		}
 		if err := runGit("checkout", tg.PRBranch); err != nil {
 			return err
 		}
@@ -304,10 +336,7 @@ func (r *Runner) stageDocWriter() error {
 			addFiles = append(addFiles, result.EvidencePath)
 		}
 		if len(addFiles) > 0 {
-			if err := runGit(append([]string{"add"}, addFiles...)...); err != nil {
-				return err
-			}
-			if err := runGit("commit", "-m", fmt.Sprintf("nightshift: docs for %s", issueNums(tg.Issues))); err != nil {
+			if err := commitFiles(addFiles, fmt.Sprintf("nightshift: docs for %s", issueNums(tg.Issues))); err != nil {
 				return err
 			}
 			if err := runGit("push", "origin", tg.PRBranch); err != nil {
@@ -410,6 +439,51 @@ func runGit(args ...string) error {
 		return fmt.Errorf("git %v: %w", args, err)
 	}
 	return nil
+}
+
+// gitPorcelainStatus returns the working tree status in machine-readable form.
+func gitPorcelainStatus() (string, error) {
+	cmd := exec.Command("git", "status", "--porcelain")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git status --porcelain: %w", err)
+	}
+	return out.String(), nil
+}
+
+// ensureCleanTree fails loudly if the working tree has any uncommitted or
+// untracked changes. Task groups run sequentially in one shared working
+// directory, so a stray file left behind by one group (an agent that forgot
+// to commit, or committed only part of what it wrote) would otherwise ride
+// along silently on `git checkout` into the next group's branch.
+func ensureCleanTree(context string) error {
+	status, err := gitPorcelainStatus()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(status) != "" {
+		return fmt.Errorf("working tree is not clean %s — refusing to continue since stray files would leak into the next task group's branch:\n%s", context, status)
+	}
+	return nil
+}
+
+// commitFiles stages exactly the given files and commits them, deterministically,
+// rather than trusting the agent's own git commit. It then verifies the tree is
+// clean afterward — if the agent wrote files outside this list, that surfaces
+// here instead of leaking into the next task group.
+func commitFiles(files []string, message string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("no files to commit for %q — agent reported none", message)
+	}
+	if err := runGit(append([]string{"add"}, files...)...); err != nil {
+		return err
+	}
+	if err := runGit("commit", "-m", message); err != nil {
+		return err
+	}
+	return ensureCleanTree(fmt.Sprintf("after committing %q", message))
 }
 
 func issueNums(issues []state.Issue) string {
