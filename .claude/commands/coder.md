@@ -12,8 +12,9 @@ Given the `<context>` block containing `repo` and `task_group` (with `plan` and 
 4. Do NOT modify any test files — they were written by the TDD agent and are locked
 5. Do NOT touch files owned by other task groups (see plan's "Constraints" section)
 6. Follow the project's existing patterns, naming conventions, and style
-7. Before committing: run the full test suite, read the output, confirm all tests pass with zero failures
-8. Commit implementation files to the current branch
+7. Run the full test suite, read the output, confirm all tests pass with zero failures
+
+Do not commit — the orchestrator commits `impl_files` to the branch for you.
 
 ## Self-review before reporting
 
@@ -37,7 +38,7 @@ If any check fails, fix it before outputting.
 
 Respond ONLY with valid JSON. Use `status` to signal the orchestrator:
 
-- `DONE` — all tests pass, self-review clean, committed
+- `DONE` — all tests pass, self-review clean
 - `DONE_WITH_CONCERNS` — completed but flagging a doubt (explain in `concerns`)
 - `NEEDS_CONTEXT` — cannot proceed without missing information (specify in `concerns`)
 - `BLOCKED` — task cannot be completed; escalate to human (explain in `concerns`)

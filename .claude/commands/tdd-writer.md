@@ -24,7 +24,8 @@ Given the `<context>` block containing `repo` and `task_group` (with an approved
 5. Do NOT write implementation code — if you find yourself writing business logic, stop
 6. Do NOT modify any existing non-test files
 7. Run each test to confirm it fails for the right reason — "feature missing", not a syntax error or import failure
-8. Commit the test files to the current branch
+
+Do not commit — the orchestrator commits `test_files` to the branch for you.
 
 ## Verification checklist (complete before output)
 

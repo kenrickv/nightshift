@@ -48,6 +48,7 @@ type TaskGroup struct {
 	Issues       []Issue  `json:"issues"`
 	FilesTouched []string `json:"files_touched"`
 	Plan         string   `json:"plan"`
+	SpecPath     string   `json:"spec_path,omitempty"`
 	TestFiles    []string `json:"test_files"`
 	ImplFiles    []string `json:"impl_files"`
 	TestOutput   string   `json:"test_output"`

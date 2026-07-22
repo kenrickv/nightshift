@@ -88,6 +88,7 @@ func (r *Runner) stageTechLeadPlan() error {
 		var result struct {
 			Plan         string   `json:"plan"`
 			FilesTouched []string `json:"files_touched"`
+			SpecPath     string   `json:"spec_path"`
 		}
 		if err := agents.RunAndParse(r.ProjectRoot, agents.RunOptions{
 			SkillName:   "tech-lead-plan",
@@ -97,8 +98,20 @@ func (r *Runner) stageTechLeadPlan() error {
 			return err
 		}
 
-		r.State.TaskGroups[i].Plan = result.Plan
-		r.State.TaskGroups[i].FilesTouched = result.FilesTouched
+		tg := &r.State.TaskGroups[i]
+		tg.Plan = result.Plan
+		tg.FilesTouched = result.FilesTouched
+		tg.SpecPath = result.SpecPath
+
+		// The agent writes specs/<id>/plan.md straight to disk while we're
+		// still on main. Commit it here, before any branch is cut, so it
+		// doesn't sit untracked and leak into the first task group's branch
+		// the way plan.md files were doing.
+		if result.SpecPath != "" {
+			if err := commitFiles([]string{result.SpecPath}, fmt.Sprintf("nightshift: plan for %s", issueNums(tg.Issues))); err != nil {
+				return err
+			}
+		}
 	}
 
 	r.State.NextStage()
@@ -142,8 +155,24 @@ func (r *Runner) stageTDDWriter() error {
 		// file, so every commit from this point on (tests, implementation,
 		// docs) lands on an isolated branch instead of main.
 		if tg.PRBranch == "" {
-			tg.PRBranch = fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
-			if err := runGit("checkout", "-b", tg.PRBranch, "main"); err != nil {
+			branch := fmt.Sprintf("nightshift/%s-%d", r.State.RunID[:8], i)
+			exists, err := branchExists(branch)
+			if err != nil {
+				return err
+			}
+			if exists {
+				// A prior run got far enough to cut this branch but crashed
+				// before its state was saved (state is only persisted once a
+				// task group's work fully completes). Treat the branch as
+				// already-cut instead of failing on "branch already exists".
+				if err := runGit("checkout", branch); err != nil {
+					return err
+				}
+			} else if err := runGit("checkout", "-b", branch, "main"); err != nil {
+				return err
+			}
+			tg.PRBranch = branch
+			if err := r.State.Save(r.StateFile); err != nil {
 				return err
 			}
 		} else if err := runGit("checkout", tg.PRBranch); err != nil {
@@ -165,6 +194,9 @@ func (r *Runner) stageTDDWriter() error {
 			return err
 		}
 
+		if len(result.TestFiles) == 0 {
+			return fmt.Errorf("tdd writer reported no test files for task group %s", tg.ID)
+		}
 		tg.TestFiles = result.TestFiles
 
 		// Commit deterministically in Go rather than trusting the agent's
@@ -172,6 +204,13 @@ func (r *Runner) stageTDDWriter() error {
 		// forgotten or partial agent commit is exactly what leaks a task
 		// group's files into the next group's branch.
 		if err := commitFiles(result.TestFiles, fmt.Sprintf("nightshift: tests for %s", issueNums(tg.Issues))); err != nil {
+			return err
+		}
+
+		// Persist per task group, not just once at the end of the loop: a
+		// later group's failure must not lose an earlier group's completed
+		// work on resume.
+		if err := r.State.Save(r.StateFile); err != nil {
 			return err
 		}
 	}
@@ -222,6 +261,10 @@ func (r *Runner) stageCoder() error {
 		if err := commitFiles(result.ImplFiles, fmt.Sprintf("nightshift: implementation for %s", issueNums(tg.Issues))); err != nil {
 			return err
 		}
+
+		if err := r.State.Save(r.StateFile); err != nil {
+			return err
+		}
 	}
 
 	r.State.NextStage()
@@ -257,10 +300,15 @@ func (r *Runner) stageValidation() error {
 			return err
 		}
 
-		r.State.TaskGroups[i].TestOutput = result.TestOutput
+		tg.TestOutput = result.TestOutput
 
 		if !result.Pass {
+			_ = r.State.Save(r.StateFile)
 			return fmt.Errorf("validation failed for group %d: %s", i, result.Reason)
+		}
+
+		if err := r.State.Save(r.StateFile); err != nil {
+			return err
 		}
 	}
 
@@ -286,15 +334,23 @@ func (r *Runner) stagePRManager() error {
 			return err
 		}
 
-		title := fmt.Sprintf("[nightshift] %s", issueNums(tg.Issues))
-		prNum, prURL, err := gh.CreatePR(r.State.Repo, tg.PRBranch, "main", title, tg.Plan)
-		if err != nil {
-			return err
+		// A resumed run may have already opened this PR before crashing pre-Save;
+		// don't file a duplicate.
+		if tg.PRNumber == 0 {
+			title := fmt.Sprintf("[nightshift] %s", issueNums(tg.Issues))
+			prNum, prURL, err := gh.CreatePR(r.State.Repo, tg.PRBranch, "main", title, tg.Plan)
+			if err != nil {
+				return err
+			}
+
+			tg.PRNumber = prNum
+			tg.PRURL = prURL
+			fmt.Printf("  PR created: %s\n", prURL)
 		}
 
-		tg.PRNumber = prNum
-		tg.PRURL = prURL
-		fmt.Printf("  PR created: %s\n", prURL)
+		if err := r.State.Save(r.StateFile); err != nil {
+			return err
+		}
 	}
 
 	r.State.NextStage()
@@ -342,6 +398,10 @@ func (r *Runner) stageDocWriter() error {
 			if err := runGit("push", "origin", tg.PRBranch); err != nil {
 				return err
 			}
+		}
+
+		if err := r.State.Save(r.StateFile); err != nil {
+			return err
 		}
 	}
 
@@ -441,6 +501,19 @@ func runGit(args ...string) error {
 	return nil
 }
 
+// branchExists reports whether a local branch with this name already exists.
+func branchExists(branch string) (bool, error) {
+	cmd := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("git show-ref %q: %w", branch, err)
+}
+
 // gitPorcelainStatus returns the working tree status in machine-readable form.
 func gitPorcelainStatus() (string, error) {
 	cmd := exec.Command("git", "status", "--porcelain")
@@ -469,20 +542,48 @@ func ensureCleanTree(context string) error {
 	return nil
 }
 
+// gitStagedFiles returns the names of files currently staged for commit.
+func gitStagedFiles() (string, error) {
+	cmd := exec.Command("git", "diff", "--cached", "--name-only")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git diff --cached --name-only: %w", err)
+	}
+	return out.String(), nil
+}
+
 // commitFiles stages exactly the given files and commits them, deterministically,
 // rather than trusting the agent's own git commit. It then verifies the tree is
 // clean afterward — if the agent wrote files outside this list, that surfaces
 // here instead of leaking into the next task group.
+//
+// If the agent already committed these files itself (skill prompts historically
+// told it to), `git add` stages no actual change — skip the commit rather than
+// failing on git's "nothing to commit" exit code. An empty file list is also a
+// no-op here: some stages (e.g. Coder, when the existing code already satisfies
+// the tests) can legitimately have nothing to commit. Callers that require at
+// least one file (e.g. TDD Writer must always produce a test) check that
+// themselves before calling in.
 func commitFiles(files []string, message string) error {
 	if len(files) == 0 {
-		return fmt.Errorf("no files to commit for %q — agent reported none", message)
+		return ensureCleanTree(fmt.Sprintf("after %q (no files reported)", message))
 	}
 	if err := runGit(append([]string{"add"}, files...)...); err != nil {
 		return err
 	}
-	if err := runGit("commit", "-m", message); err != nil {
+
+	staged, err := gitStagedFiles()
+	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(staged) != "" {
+		if err := runGit("commit", "-m", message); err != nil {
+			return err
+		}
+	}
+
 	return ensureCleanTree(fmt.Sprintf("after committing %q", message))
 }
 
